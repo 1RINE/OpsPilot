@@ -8,7 +8,7 @@ export interface TaskOptions {
   maxTokens: number;
   maxSteps: number;
   contextBudget: number;
-  approvalPolicy: "EVERY_REMOTE_CALL" | "READ_ONLY";
+  approvalPolicy: "DEFAULT" | "TRUSTED";
 }
 defineProps<{ capabilities: { models: string[] }; compact?: boolean }>();
 const model = defineModel<TaskOptions>({ required: true });
@@ -33,7 +33,7 @@ function applyOptions() {
     <form method="dialog" @submit.stop="applyOptions">
       <h2>任务配置</h2>
       <div class="option-field"><span>模型</span><AppSelect v-model="draft.model" label="模型" :options="capabilities.models.map(name => ({ value: name, label: name }))" /></div>
-      <div class="option-field"><span>审批策略</span><AppSelect v-model="draft.approvalPolicy" label="审批策略" :options="[{ value: 'EVERY_REMOTE_CALL', label: '每次远端操作逐次审批' }, { value: 'READ_ONLY', label: '仅允许只读工具，逐次审批' }]" /></div>
+      <div class="option-field"><span>审批策略</span><AppSelect v-model="draft.approvalPolicy" label="审批策略" :options="[{ value: 'DEFAULT', label: '默认模式（只读自动，修改需审批）' }, { value: 'TRUSTED', label: '完全访问（仅危险操作需审批）' }]" /></div>
       <label
         >Temperature<input
           v-model.number="draft.temperature"

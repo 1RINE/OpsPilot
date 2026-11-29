@@ -29,15 +29,22 @@ const reviewed = ref(new Set<string>());
 const now = ref(Date.now());
 
 const observation = ref("");
-const probe = ref("");
 
-const probeOptions = [
-  { value: "", label: "由 Agent 分析", description: "根据你的问题决定是否需要采集数据" },
-  { value: "disk_usage", label: "先采集磁盘", description: "审批后查看磁盘占用" },
-  { value: "memory", label: "先采集内存" },
-  { value: "load", label: "先采集系统负载" },
-  { value: "processes", label: "先采集进程" },
+const permissionPolicyOptions: {
+  value: "DEFAULT" | "TRUSTED";
+  label: string;
+  description: string;
+}[] = [
+  { value: "DEFAULT", label: "默认模式", description: "只读自动执行，修改与危险操作需审批" },
+  { value: "TRUSTED", label: "完全访问", description: "仅危险命令需审批，其余自动执行" },
 ];
+function savedApprovalPolicy(): "DEFAULT" | "TRUSTED" {
+  try {
+    return localStorage.getItem("opspilot.approvalPolicy") === "TRUSTED" ? "TRUSTED" : "DEFAULT";
+  } catch {
+    return "DEFAULT";
+  }
+}
 const suggestions = [
   { label: "排查服务 502", text: "网站偶尔返回 502，帮我分析原因。", icon: Server },
   { label: "查看磁盘占用", text: "磁盘快满了，帮我看看从哪里排查。", icon: HardDrive },
@@ -55,7 +62,7 @@ const taskOptions = ref<Options>({
   maxTokens: 2048,
   maxSteps: 25,
   contextBudget: 16000,
-  approvalPolicy: "EVERY_REMOTE_CALL",
+  approvalPolicy: savedApprovalPolicy(),
 });
 const tasks = ref<Conversation[]>([]);
 const agent = useAgentStore();
@@ -96,22 +103,71 @@ const history = computed(() => {
 const pending = computed(() =>
   detail.value?.approvals.filter((item: any) => item.status === "PENDING_APPROVAL") ?? [],
 );
+const activeApproval = computed(() => pending.value[0]);
+const rawTaskPolicy = computed(() => {
+  if (!detail.value) return taskOptions.value.approvalPolicy;
+  try {
+    const parsed = JSON.parse(detail.value.task.config_snapshot_json || "{}");
+    return typeof parsed.approvalPolicy === "string" ? parsed.approvalPolicy : "DEFAULT";
+  } catch {
+    return "DEFAULT";
+  }
+});
+const currentPolicy = computed<"DEFAULT" | "TRUSTED">(() =>
+  rawTaskPolicy.value === "TRUSTED" ? "TRUSTED" : "DEFAULT",
+);
+const policyModel = computed<"DEFAULT" | "TRUSTED">({
+  get: () => currentPolicy.value,
+  set: (next) => {
+    void changePolicy(next);
+  },
+});
+function parsedApprovalArgs(approval: any): Record<string, any> {
+  if (!approval?.args_json) return {};
+  try {
+    return JSON.parse(approval.args_json);
+  } catch {
+    return {};
+  }
+}
+function approvalSummary(approval: any): string {
+  const args = parsedApprovalArgs(approval);
+  if (approval.probe_id === "write_remote_file") {
+    return `修改文件 ${args.path || ""}`.trim();
+  }
+  if (approval.probe_id === "read_remote_file") {
+    return `读取文件 ${args.path || ""}`.trim();
+  }
+  return `执行 ${toolLabel(approval.probe_id)}`;
+}
+function remainingLabel(expireAt: string): string {
+  const seconds = Math.max(0, Math.floor((Date.parse(expireAt) - now.value) / 1000));
+  if (seconds <= 0) return "已过期";
+  const mins = Math.floor(seconds / 60);
+  const secs = String(seconds % 60).padStart(2, "0");
+  return `${mins}:${secs} 后过期`;
+}
 const replyHint = computed(() => {
   if (!props.hostId) return "请先选择主机。";
   if (!selected.value) return "";
   if (!detail.value) return "正在载入对话…";
-  if (detail.value.task.status === "WAITING_APPROVAL") return "处理待审批操作后即可继续。";
   if (!capabilities.value?.modelAvailable) return "配置模型后可继续追问。";
   const task = detail.value.task;
   if (Number(task.current_step) >= Number(task.max_steps)) return "已达到此任务步数上限，请新建对话。";
   if (task.status === "RUNNING") return "Agent 正在分析…";
   if (task.status === "NEEDS_RECONCILIATION") return "记录人工核对结果后即可继续。";
-  if (!["WAITING_USER", "COMPLETED", "INSUFFICIENT_EVIDENCE"].includes(task.status)) return "此任务已结束，请新建对话。";
+  if (!["WAITING_USER", "WAITING_APPROVAL", "COMPLETED", "INSUFFICIENT_EVIDENCE"].includes(task.status)) return "此任务已结束，请新建对话。";
   return "";
 });
 const canSend = computed(() => !!props.hostId && !!capabilities.value &&
   !busy.value && !!draft.value.trim() && (!selected.value || (!!detail.value && !replyHint.value)));
-const sendLabel = computed(() => !selected.value && capabilities.value?.modelAvailable === false && !probe.value ? "保存问题" : "发送");
+const sendLabel = computed(() =>
+  activeApproval.value
+    ? "拒绝并继续"
+    : !selected.value && capabilities.value?.modelAvailable === false
+      ? "保存问题"
+      : "发送",
+);
 const toolLabels: Record<string, string> = {
   run_probe: "采集系统信息",
   read_remote_file: "读取远端文件",
@@ -119,9 +175,13 @@ const toolLabels: Record<string, string> = {
   get_host_snapshot: "获取主机指标",
   finish_task: "分析结果",
   ask_user: "Agent",
+  disk_usage: "磁盘占用",
+  memory: "内存",
+  load: "系统负载",
+  processes: "进程",
 };
 function toolLabel(name: string) {
-  return toolLabels[name] ?? probeOptions.find(item => item.value === name)?.label ?? name;
+  return toolLabels[name] ?? name;
 }
 
 const usage = ref<any[]>([]);
@@ -131,7 +191,6 @@ const visibleUsage = computed(() => selected.value
 );
 const error = ref("");
 const busy = ref(false);
-const reasons = ref<Record<string, string>>({});
 const visibleEvents = computed(() =>
   events.value.filter(
     (event) =>
@@ -308,6 +367,24 @@ async function act(run: () => Promise<void>) {
   }
 }
 
+async function changePolicy(nextPolicy: "DEFAULT" | "TRUSTED") {
+  taskOptions.value.approvalPolicy = nextPolicy;
+  try {
+    localStorage.setItem("opspilot.approvalPolicy", nextPolicy);
+  } catch {
+    // Ignore storage write errors in restricted contexts.
+  }
+  if (
+    selected.value &&
+    detail.value &&
+    !["CANCELLED", "FAILED"].includes(detail.value.task.status)
+  ) {
+    await act(async () => {
+      await api.put(`/tasks/${selected.value}/policy`, { approvalPolicy: nextPolicy });
+    });
+  }
+}
+
 async function approve(approval: any) {
   if (
     approval.risk === "CRITICAL" &&
@@ -322,21 +399,26 @@ async function send() {
   if (!canSend.value) return;
   const hostId = props.hostId;
   const taskId = selected.value;
+  const approvalId = activeApproval.value?.id;
   const key = draftKey.value;
   const message = draft.value.trim();
   await act(async () => {
-    if (taskId) {
+    if (approvalId) {
+      await request(`/approvals/${approvalId}/reject`, {
+        reason: message,
+        continueAfterReject: true,
+      });
+    } else if (taskId) {
       await request(`/tasks/${taskId}/messages`, { text: message });
     } else {
       const task = await request("/tasks", {
         hostId,
         goal: message,
-        probeId: probe.value || null,
+        probeId: null,
         options: taskOptions.value,
       });
       if (hostId === props.hostId && !selected.value) {
         selected.value = task.id;
-        probe.value = "";
       }
     }
     delete drafts.value[key];
@@ -365,7 +447,6 @@ async function selectConversation(id: string) {
   historyOpen.value = false;
   error.value = "";
   if (!id) {
-    probe.value = "";
     await nextTick();
     composer.value?.focus();
   } else {
@@ -377,7 +458,6 @@ watch(() => props.hostId, () => {
   selected.value = "";
   historyOpen.value = false;
   error.value = "";
-  probe.value = "";
 });
 
 async function scrollLatest() {
@@ -393,13 +473,19 @@ function onThreadScroll() {
   followLatest.value = element.scrollHeight - element.scrollTop - element.clientHeight < 72;
   if (followLatest.value) showLatest.value = false;
 }
-watch([() => events.value.length, () => pending.value.length, () => detail.value?.task?.status], () => {
-  if (followLatest.value) void scrollLatest();
-  else showLatest.value = true;
-});
-function showApproval() {
-  document.getElementById("approval-" + pending.value[0]?.id)?.focus();
-}
+watch(
+  [
+    () => events.value.length,
+    () => pending.value.length,
+    () => detail.value?.task?.status,
+    () => agent.streaming?.text.length ?? 0,
+    () => agent.streaming?.thinking.length ?? 0,
+  ],
+  () => {
+    if (followLatest.value) void scrollLatest();
+    else showLatest.value = true;
+  },
+);
 
 async function connect() {
   socket?.close();
@@ -417,8 +503,11 @@ async function connect() {
     next.onmessage = ({ data }) => {
       if (version !== generation) return;
       try {
-        agent.receive(JSON.parse(data));
-        void refresh();
+        const frame = JSON.parse(data);
+        agent.receive(frame);
+        if (!["stream_delta", "stream_snapshot", "stream_end"].includes(frame.type)) {
+          void refresh();
+        }
       } catch (problem) {
         error.value = describe(problem);
       }
@@ -434,7 +523,6 @@ async function connect() {
 watch(selected, () => {
   review.value = undefined;
   observation.value = "";
-  reasons.value = {};
   followLatest.value = true;
   showLatest.value = false;
   generation++;
@@ -592,81 +680,6 @@ onBeforeUnmount(() => {
           <pre v-else>{{ JSON.stringify(event.payload, null, 2) }}</pre>
         </article>
       </template>
-      <article
-        v-for="approval in pending"
-        :id="'approval-' + approval.id"
-        tabindex="-1"
-        :key="approval.id"
-        class="approval-card"
-        :class="approval.risk.toLowerCase()"
-      >
-        <div class="row">
-          <h3>工具审批</h3>
-          <span class="badge">{{ approval.risk }}</span>
-        </div>
-        <p>{{ approval.host_name }} · {{ approval.hostname }}</p>
-        <p v-if="approval.execution_username" class="small">
-          执行账号 {{ approval.execution_username }} · 端口
-          {{ approval.target_port }}
-        </p>
-        <p>{{ toolLabel(approval.probe_id) }} · v{{ approval.tool_version }}</p>
-        <p class="small">
-          {{
-            approval.risk === "HIGH"
-              ? "配置文件写入，需要审阅完整变更。"
-              : approval.risk === "LOW"
-                ? "只读操作，需要本次批准。"
-                : "请核对风险规则与完整参数后决定是否执行。"
-          }}
-        </p>
-        <details v-if="approval.host_fingerprint">
-          <summary>冻结的主机指纹</summary>
-          <code>{{ approval.host_fingerprint }}</code>
-        </details>
-        <pre>{{ approval.args_json || approval.command }}</pre>
-        <progress
-          :max="300"
-          :value="Math.max(0, (Date.parse(approval.expire_at) - now) / 1000)"
-        ></progress>
-        <p class="small">
-          截止 {{ new Date(approval.expire_at).toLocaleString() }}
-        </p>
-        <label
-          >拒绝理由<input v-model="reasons[approval.id]" maxlength="1000"
-        /></label>
-        <button
-          v-if="approval.probe_id === 'write_remote_file'"
-          :disabled="busy"
-          @click="review = approval"
-        >
-          审阅文件 Diff
-        </button>
-        <div class="row">
-          <button
-            class="primary"
-            :disabled="
-              busy ||
-              (approval.probe_id === 'write_remote_file' &&
-                !reviewed.has(approval.id))
-            "
-            @click="approve(approval)"
-          >
-            批准执行
-          </button>
-          <button
-            :disabled="busy"
-            @click="
-              act(async () => {
-                await request('/approvals/' + approval.id + '/reject', {
-                  reason: reasons[approval.id] ?? '',
-                });
-              })
-            "
-          >
-            拒绝
-          </button>
-        </div>
-      </article>
       <FileApprovalReview
         v-if="review"
         :host-id="detail.task.host_id"
@@ -677,8 +690,45 @@ onBeforeUnmount(() => {
           review = undefined;
         "
       />
+      <template v-if="agent.streaming">
+        <details
+          v-if="agent.streaming.thinking"
+          class="thinking-card streaming-thinking"
+        >
+          <summary class="thinking-summary">
+            <span v-if="!agent.streaming.text" class="thinking-pulse"></span>
+            <ChevronRight :size="13" class="thinking-chevron" />
+            <span>{{ agent.streaming.text ? "思考过程" : "思考中…" }}</span>
+            <span class="thinking-meta">{{ thinkingMeta(agent.streaming.thinking) }}</span>
+          </summary>
+          <div class="thinking-body">{{ agent.streaming.thinking }}</div>
+        </details>
+        <article v-if="agent.streaming.text" class="event-card">
+          <span class="event-author">Agent</span>
+          <div
+            class="agent-message streaming-message"
+            v-html="markdown(agent.streaming.text)"
+          ></div>
+        </article>
+        <div
+          v-else-if="agent.streaming.tool"
+          class="thinking-live"
+          role="status"
+        >
+          <span class="thinking-pulse"></span>
+          <span>正在准备 {{ toolLabel(agent.streaming.tool) }}…</span>
+        </div>
+        <div
+          v-else-if="!agent.streaming.thinking"
+          class="thinking-live"
+          role="status"
+        >
+          <span class="thinking-pulse"></span>
+          <span>思考中…</span>
+        </div>
+      </template>
       <div
-        v-if="detail.task.status === 'RUNNING' && !pending.length"
+        v-else-if="detail.task.status === 'RUNNING' && !pending.length"
         class="thinking-live"
         role="status"
       >
@@ -690,19 +740,78 @@ onBeforeUnmount(() => {
 
     <footer v-show="!historyOpen" class="agent-footer">
       <button v-if="showLatest" type="button" class="agent-jump" @click="scrollLatest"><ArrowDown :size="14" /> 最新消息</button>
-      <button v-if="pending.length" type="button" class="agent-approval-link" @click="showApproval">
-        <ShieldCheck :size="16" /> {{ pending.length }} 项操作待审批 <ChevronRight :size="15" />
-      </button>
+      <section
+        v-if="activeApproval"
+        class="approval-dock"
+        :class="activeApproval.risk.toLowerCase()"
+        aria-label="待审批操作"
+      >
+        <div class="approval-dock-head">
+          <span class="badge">{{ activeApproval.risk }}</span>
+          <strong class="approval-dock-title ellipsis">{{ approvalSummary(activeApproval) }}</strong>
+          <span v-if="pending.length > 1" class="approval-dock-queue">还有 {{ pending.length - 1 }} 项</span>
+        </div>
+        <p class="approval-dock-meta">
+          <span>{{ activeApproval.execution_username ? activeApproval.execution_username + '@' : '' }}{{ activeApproval.hostname }}{{ activeApproval.target_port ? ':' + activeApproval.target_port : '' }}</span>
+          <span>{{ remainingLabel(activeApproval.expire_at) }}</span>
+        </p>
+        <details class="approval-dock-details">
+          <summary>查看参数与主机指纹</summary>
+          <pre>{{ activeApproval.args_json || activeApproval.command }}</pre>
+          <code v-if="activeApproval.host_fingerprint" class="approval-dock-fp">{{ activeApproval.host_fingerprint }}</code>
+        </details>
+        <div class="approval-dock-actions">
+          <button
+            v-if="activeApproval.probe_id === 'write_remote_file'"
+            type="button"
+            :disabled="busy"
+            @click="review = activeApproval"
+          >
+            审阅 Diff
+          </button>
+          <button
+            type="button"
+            class="primary"
+            :disabled="
+              busy ||
+              (activeApproval.probe_id === 'write_remote_file' &&
+                !reviewed.has(activeApproval.id))
+            "
+            @click="approve(activeApproval)"
+          >
+            批准执行
+          </button>
+          <button
+            type="button"
+            :disabled="busy"
+            @click="
+              act(async () => {
+                await request('/approvals/' + activeApproval.id + '/reject', {
+                  reason: '',
+                  continueAfterReject: false,
+                });
+              })
+            "
+          >
+            拒绝
+          </button>
+        </div>
+      </section>
       <p v-if="error" class="alert" role="alert">{{ error }}</p>
       <form class="agent-compose" aria-label="发送消息" @submit.prevent="send">
         <textarea ref="composer" v-model="draft" :aria-label="selected ? '继续对话' : '你的问题'"
-          :placeholder="selected ? '补充日志或继续追问…' : '输入问题，或粘贴日志…'"
+          :placeholder="activeApproval ? '输入指示：拒绝本次操作并让 Agent 按你的要求继续当前对话…' : (selected ? '补充日志或继续追问…' : '输入问题，或粘贴日志…')"
           :disabled="!hostId || busy" rows="3" maxlength="4000"
           @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send"></textarea>
         <div class="agent-compose-bar">
           <div class="agent-compose-tools">
-            <AppSelect v-if="!selected" v-model="probe" label="采集起点"
-              :options="probeOptions" :disabled="!hostId || busy" />
+            <AppSelect
+              v-model="policyModel"
+              label="权限模式"
+              class="policy-select"
+              :options="permissionPolicyOptions"
+              :disabled="!hostId || busy || (!!detail && ['CANCELLED', 'FAILED'].includes(detail.task.status))"
+            />
             <TaskOptions v-if="!selected && capabilities" compact v-model="taskOptions" :capabilities="capabilities" />
             <details :key="selected" class="agent-meta">
               <summary>{{ selected ? "对话详情" : "用量" }}</summary>
@@ -737,8 +846,10 @@ onBeforeUnmount(() => {
       </form>
       <p class="agent-footer-note" role="status">
         <template v-if="replyHint">{{ replyHint }}</template>
-        <template v-else-if="capabilities?.modelAvailable === false && !probe">模型未配置 · 可保存问题或选择快捷采集</template>
-        <template v-else><ShieldCheck :size="14" /> 远端操作需审批</template>
+        <template v-else-if="activeApproval"><ShieldCheck :size="14" /> 可批准/拒绝上方操作，或直接输入指示继续当前对话</template>
+        <template v-else-if="capabilities?.modelAvailable === false">模型未配置 · 可先保存问题</template>
+        <template v-else-if="currentPolicy === 'TRUSTED'"><ShieldCheck :size="14" /> 完全访问 · 仅危险命令需审批</template>
+        <template v-else><ShieldCheck :size="14" /> 默认模式 · 只读自动执行，修改与危险操作需审批</template>
       </p>
     </footer>
   </section>
@@ -924,18 +1035,75 @@ onBeforeUnmount(() => {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.1); }
 }
-.agent-pane summary { cursor: pointer; }
-.approval-card {
-  padding: 12px;
-  border: 1px solid #536b7c;
-  border-radius: 9px;
-  background: #172231;
-  scroll-margin-block: 12px;
+.streaming-message :deep(> *:last-child)::after,
+.streaming-message:empty::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: var(--agent-accent);
+  animation: stream-blink 0.9s steps(2, start) infinite;
 }
-.approval-card:focus { outline: 2px solid var(--agent-accent); outline-offset: 2px; }
-.approval-card.medium, .approval-card.high { border-color: #a87d4c; }
-.approval-card.critical { border-color: #f07786; background: #34202c; }
-.approval-card progress { width: 100%; }
+@keyframes stream-blink {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.15; }
+}
+.agent-pane summary { cursor: pointer; }
+.approval-dock {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid #495d75;
+  border-radius: 10px;
+  background: #172231;
+}
+.approval-dock.medium, .approval-dock.high { border-color: #a87d4c; }
+.approval-dock.critical { border-color: #f07786; background: #2d1c26; }
+.approval-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.approval-dock-title { font-size: 13px; color: #eef3fb; min-width: 0; flex: 1; }
+.approval-dock-queue { color: #f0c17f; font-size: 11px; white-space: nowrap; }
+.approval-dock-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #96a7be;
+  font-size: 11.5px;
+}
+.approval-dock-details summary {
+  color: #9fb0c7;
+  font-size: 11.5px;
+  user-select: none;
+}
+.approval-dock-details pre {
+  margin-top: 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: #0f1622;
+  max-height: 120px;
+}
+.approval-dock-fp {
+  display: block;
+  margin-top: 5px;
+  font-size: 11px;
+  color: #8fa1ba;
+  word-break: break-all;
+}
+.approval-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.approval-dock-actions button { min-height: 30px; padding: 4px 11px; font-size: 12px; }
 .agent-thread form { display: grid; gap: 8px; margin-bottom: 12px; }
 pre {
   font: 12px/1.6 Menlo, monospace;
@@ -972,11 +1140,11 @@ pre {
 .agent-compose textarea::placeholder { color: #9aa8be; }
 .agent-compose-bar { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 5px 7px 7px; }
 .agent-compose-tools { gap: 4px; min-width: 0; }
-.agent-compose-tools :deep(.app-select) { width: 110px; }
+.agent-compose-tools :deep(.app-select) { width: auto; min-width: 98px; max-width: 142px; }
 .agent-compose-tools :deep(.select-trigger) {
   min-height: 32px;
   gap: 3px;
-  padding: 4px 6px;
+  padding: 4px 7px;
   font-size: 12px;
 }
 .agent-meta > summary {
@@ -1007,8 +1175,6 @@ pre {
 .agent-send { color: #201a32; background: #c7bbff; border-color: #dacfff; font-size: 12px; font-weight: 700; }
 .agent-send:hover:not(:disabled) { background: #ded4ff; }
 .agent-footer-note { display: flex; align-items: center; gap: 5px; color: #a5b3c7; font-size: 11px; line-height: 1.4; }
-.agent-approval-link { justify-content: flex-start; background: #322a23; border-color: #76593a; color: #f3d5ac; font-size: 13px; }
-.agent-approval-link svg:last-child { margin-left: auto; }
 .agent-jump { position: absolute; z-index: 1; right: 14px; bottom: calc(100% + 8px); font-size: 12px; box-shadow: 0 3px 15px #090e17ae; }
 @media (max-height: 560px) {
   .agent-compose textarea { height: 56px; min-height: 56px; }

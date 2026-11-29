@@ -233,4 +233,82 @@ class DiagnosticModelTest {
       server.stop(0);
     }
   }
+
+  @Test
+  void jsonTextStreamExtractorHandlesSplitEscapesAndNestedFields() {
+    var extractor = new JsonTextStreamExtractor("text");
+    String json =
+        "{\"evidenceSeq\":12,\"nested\":{\"text\":\"ignore\"},\"text\":\"你好\\n\\\"世界\\\"\\\\\\u4e2d\\u6587\"}";
+    var emitted = new StringBuilder();
+    for (int i = 0; i < json.length(); i++) {
+      emitted.append(extractor.feed(json.substring(i, i + 1)));
+    }
+    assertThat(emitted.toString()).isEqualTo("你好\n\"世界\"\\中文");
+  }
+
+  @Test
+  void streamsSseThinkingAndToolTextDeltasIntoAgentPush() throws Exception {
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/messages",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          String sse =
+              String.join(
+                  "\n\n",
+                  "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sse\",\"usage\":{\"input_tokens\":45,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":10}}}",
+                  "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+                  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先分析\"}}",
+                  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"需求\"}}",
+                  "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}",
+                  "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sse\",\"name\":\"ask_user\",\"input\":{}}}",
+                  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"te\"}}",
+                  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"xt\\\":\\\"你好\"}}",
+                  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"！\\\"}\"}}",
+                  "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}",
+                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":18}}",
+                  "event: message_stop\ndata: {\"type\":\"message_stop\"}",
+                  "");
+          byte[] body = sse.getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    server.start();
+    try {
+      var db = mock(JdbcTemplate.class);
+      var store =
+          new AgentStore(
+              db, new ObjectMapper(), mock(org.springframework.beans.factory.ObjectProvider.class));
+      var contexts = mock(ContextAssembler.class);
+      var messages = mock(MessageReconstructor.class);
+      when(messages.reconstruct("task")).thenReturn(List.of(new UserMessage("你好")));
+      var push = mock(AgentPush.class);
+      var model =
+          new DiagnosticModel(
+              store,
+              contexts,
+              messages,
+              push,
+              "fixture",
+              "test",
+              "http://127.0.0.1:" + server.getAddress().getPort());
+
+      var result = model.next(Map.of("id", "task", "user_goal", "你好"));
+      assertThat(result.action()).isEqualTo("ask");
+      assertThat(result.thinking()).isEqualTo("先分析需求");
+      assertThat(result.arguments()).isEqualTo("{\"text\":\"你好！\"}");
+      assertThat(result.inputTokens()).isEqualTo(45L);
+      assertThat(result.outputTokens()).isEqualTo(18L);
+      verify(push).publishStreamDelta(eq("task"), anyString(), eq("thinking"), eq("先分析"), isNull());
+      verify(push).publishStreamDelta(eq("task"), anyString(), eq("thinking"), eq("需求"), isNull());
+      verify(push)
+          .publishStreamDelta(eq("task"), anyString(), eq("text"), eq("你好"), eq("ask_user"));
+      verify(push)
+          .publishStreamDelta(eq("task"), anyString(), eq("text"), eq("！"), eq("ask_user"));
+    } finally {
+      server.stop(0);
+    }
+  }
 }

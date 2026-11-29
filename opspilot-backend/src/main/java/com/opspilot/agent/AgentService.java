@@ -80,6 +80,9 @@ public class AgentService {
             customModel);
     String id = UUID.randomUUID().toString();
     boolean hasModel = modelAvailable(owner);
+    String policy = snapshot.get("approvalPolicy").toString();
+    var quickRisk = automatic ? null : assessRisk("run_probe", probe);
+    boolean quickNeedsApproval = quickRisk != null && requiresApproval(policy, quickRisk);
     tx.executeWithoutResult(
         transaction -> {
           store.db.update(
@@ -115,33 +118,60 @@ public class AgentService {
           store.event(id, "TOOL_CALL", call, Map.of("tool", "run_probe", "probeId", probe));
           store.db.update(
               """
-                    INSERT INTO tool_approval(id,task_id,tool_call_id,probe_id,binding_json,status,expire_at)
-                    VALUES(?,?,?,?,?,'PENDING_APPROVAL',DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL 5 MINUTE))
+                    INSERT INTO tool_approval(id,task_id,tool_call_id,probe_id,binding_json,status,reviewer_comment,expire_at)
+                    VALUES(?,?,?,?,?,?,?,DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL 5 MINUTE))
                     """,
               approval,
               id,
               call,
               probe,
-              binding);
-          freezeApproval(approval, owner, hostId, "run_probe");
-          store.event(
-              id,
-              "APPROVAL_REQUIRED",
-              call,
-              Map.of(
-                  "approvalId",
-                  approval,
-                  "probeId",
-                  probe,
-                  "command",
-                  ProbeExecutor.COMMANDS.get(probe),
-                  "risk",
-                  risk.classify(ProbeExecutor.COMMANDS.get(probe)).level().name()));
+              binding,
+              quickNeedsApproval ? "PENDING_APPROVAL" : "AUTO_APPROVED",
+              quickNeedsApproval ? null : "AUTO_POLICY:" + policy);
+          freezeApproval(approval, owner, hostId, "run_probe", quickRisk);
           store.db.update("UPDATE agent_task SET current_step=1 WHERE id=?", id);
-          store.status(id, "WAITING_APPROVAL");
+          if (quickNeedsApproval) {
+            store.event(
+                id,
+                "APPROVAL_REQUIRED",
+                call,
+                Map.of(
+                    "approvalId",
+                    approval,
+                    "probeId",
+                    probe,
+                    "command",
+                    ProbeExecutor.COMMANDS.get(probe),
+                    "risk",
+                    quickRisk.name()));
+            store.status(id, "WAITING_APPROVAL");
+          } else {
+            store.db.update(
+                "INSERT INTO tool_execution(tool_call_id,task_id,approval_id,status) VALUES(?,?,?,'READY')",
+                call,
+                id,
+                approval);
+          }
         });
-    if (automatic && hasModel) dispatch(id);
+    if ((automatic && hasModel) || (!automatic && !quickNeedsApproval)) dispatch(id);
     return id;
+  }
+
+  static boolean requiresApproval(String policy, RiskPolicyEngine.Level riskLevel) {
+    return switch (policy == null ? "DEFAULT" : policy) {
+      case "DEFAULT" -> riskLevel != RiskPolicyEngine.Level.LOW;
+      case "TRUSTED" -> riskLevel == RiskPolicyEngine.Level.CRITICAL;
+      default -> true;
+    };
+  }
+
+  private RiskPolicyEngine.Level assessRisk(String toolName, String probeId) {
+    return switch (toolName) {
+      case "run_probe" -> risk.classify(ProbeExecutor.COMMANDS.getOrDefault(probeId, "")).level();
+      case "read_remote_file" -> RiskPolicyEngine.Level.LOW;
+      case "write_remote_file" -> RiskPolicyEngine.Level.HIGH;
+      default -> RiskPolicyEngine.Level.HIGH;
+    };
   }
 
   boolean modelAvailable(long owner) {
@@ -167,14 +197,19 @@ public class AgentService {
     dispatch(id);
   }
 
-  private void freezeApproval(String approval, long owner, long host, String tool) {
+  private void freezeApproval(
+      String approval, long owner, long host, String tool, RiskPolicyEngine.Level level) {
     var identity = probes.approvalIdentity(owner, host);
-    String level = tool.equals("write_remote_file") ? "HIGH" : "LOW";
     String rule =
-        tool.equals("write_remote_file") ? "configuration-write" : "approved-read-only-operation";
+        switch (level) {
+          case CRITICAL -> "critical-operation";
+          case HIGH, MEDIUM ->
+              tool.equals("write_remote_file") ? "configuration-write" : "elevated-operation";
+          case LOW -> "approved-read-only-operation";
+        };
     store.db.update(
         "UPDATE tool_approval SET risk_level=?,matched_rules_json=? WHERE id=?",
-        level,
+        level.name(),
         store.encode(List.of(rule)),
         approval);
     if (identity != null)
@@ -190,8 +225,49 @@ public class AgentService {
           approval);
   }
 
+  public void updatePolicy(long owner, String id, String policy) {
+    if (!Set.of("DEFAULT", "TRUSTED", "EVERY_REMOTE_CALL", "READ_ONLY").contains(policy)) {
+      throw Api.badInput("无效的权限模式");
+    }
+    tx.executeWithoutResult(
+        transaction -> {
+          store.require(owner, id);
+          var task = store.lock(id);
+          if (Set.of("CANCELLED", "FAILED").contains(task.get("status"))) {
+            throw Api.conflict("已结束的任务无法修改权限模式");
+          }
+          var node =
+              (com.fasterxml.jackson.databind.node.ObjectNode)
+                  store.payload(task.getOrDefault("config_snapshot_json", "{}").toString());
+          node.put("approvalPolicy", policy);
+          if (!"READ_ONLY".equals(policy)) {
+            boolean hasWrite = false;
+            for (var tool : node.path("tools")) {
+              if ("write_remote_file".equals(tool.path("name").asText())) {
+                hasWrite = true;
+                break;
+              }
+            }
+            if (!hasWrite) {
+              node.set("tools", store.json.valueToTree(ToolRegistry.TOOLS));
+            }
+          }
+          store.db.update(
+              "UPDATE agent_task SET config_snapshot_json=? WHERE id=?", store.encode(node), id);
+        });
+  }
+
   public void decide(long owner, String approvalId, boolean approve, String reason) {
-    String id =
+    decide(owner, approvalId, approve, reason, false);
+  }
+
+  public void decide(
+      long owner,
+      String approvalId,
+      boolean approve,
+      String reason,
+      boolean continueAfterReject) {
+    var decision =
         tx.execute(
             transaction -> {
               var approvals =
@@ -224,21 +300,46 @@ public class AgentService {
                     taskId,
                     approvalId);
                 store.status(taskId, "RUNNING");
-              } else {
-                store.event(
-                    taskId,
-                    "TOOL_RESULT",
-                    call,
-                    Map.of("status", "REJECTED_BY_USER", "reason", reason));
-                store.status(taskId, "RUNNING");
-                resolveQueued(taskId, call);
-                advanceQueued(taskId);
-                if ("RUNNING".equals(store.lock(taskId).get("status")))
-                  store.status(taskId, "WAITING_USER");
+                return Map.entry(taskId, true);
               }
-              return taskId;
+              store.event(
+                  taskId,
+                  "TOOL_RESULT",
+                  call,
+                  Map.of("status", "REJECTED_BY_USER", "reason", reason));
+              resolveQueued(taskId, call);
+              if (continueAfterReject && reason != null && !reason.isBlank()) {
+                cancelQueued(taskId, "REJECTED_BY_USER");
+                if (modelAvailable(owner)
+                    && ((Number) task.get("current_step")).intValue()
+                        < ((Number) task.get("max_steps")).intValue()) {
+                  store.event(taskId, "USER_MESSAGE", null, Map.of("text", reason.strip()));
+                  store.status(taskId, "RUNNING");
+                  return Map.entry(taskId, true);
+                }
+                store.status(taskId, "WAITING_USER");
+                return Map.entry(taskId, false);
+              }
+              store.status(taskId, "RUNNING");
+              advanceQueued(taskId);
+              if (hasReadyExecution(taskId)) {
+                return Map.entry(taskId, true);
+              }
+              if ("RUNNING".equals(store.lock(taskId).get("status"))) {
+                store.status(taskId, "WAITING_USER");
+              }
+              return Map.entry(taskId, false);
             });
-    if (approve) dispatch(id);
+    if (decision != null && decision.getValue()) dispatch(decision.getKey());
+  }
+
+  private boolean hasReadyExecution(String id) {
+    Integer count =
+        store.db.queryForObject(
+            "SELECT COUNT(*) FROM tool_execution WHERE task_id=? AND status='READY'",
+            Integer.class,
+            id);
+    return count != null && count > 0;
   }
 
   public void cancel(long owner, String id) {
@@ -373,7 +474,7 @@ public class AgentService {
                       """
                     SELECT e.tool_call_id,a.probe_id,a.binding_json,a.args_json,a.tool_version FROM tool_execution e
                     JOIN tool_approval a ON a.id=e.approval_id
-                    WHERE e.task_id=? AND e.status='READY' AND a.status='APPROVED'
+                    WHERE e.task_id=? AND e.status='READY' AND a.status IN ('APPROVED','AUTO_APPROVED')
                     """,
                       id);
               if (rows.isEmpty()) return null;
@@ -413,32 +514,40 @@ public class AgentService {
     Object result = executeClaimed(claimed);
     String resultStatus = store.json.valueToTree(result).path("status").asText();
     boolean hasModel = modelAvailable(owner);
-    tx.executeWithoutResult(
-        transaction -> {
-          var task = store.lock(id);
-          String call = (String) claimed.get("tool_call_id");
-          store.db.update(
-              "UPDATE tool_execution SET status=?,result_json=? WHERE tool_call_id=?",
-              resultStatus,
-              store.encode(result),
-              call);
-          store.event(id, "TOOL_RESULT", call, result);
-          resolveQueued(id, call);
-          if ("CANCELLED".equals(task.get("status"))) return;
-          if ("UNKNOWN".equals(resultStatus)) store.status(id, "NEEDS_RECONCILIATION");
-          else {
-            advanceQueued(id);
-            if ("RUNNING".equals(store.lock(id).get("status")) && !hasModel) {
-              store.event(
-                  id,
-                  "ASSISTANT_TEXT",
-                  null,
-                  Map.of("text", "已保存探针证据。请在右上角「设置」中配置大模型 API 网址和 Key 后继续 AI 诊断。"));
-              store.status(id, "WAITING_USER");
-            }
-          }
-        });
-    if (hasModel) nextStep(id);
+    boolean hasMoreReady =
+        Boolean.TRUE.equals(
+            tx.execute(
+                transaction -> {
+                  var task = store.lock(id);
+                  String call = (String) claimed.get("tool_call_id");
+                  store.db.update(
+                      "UPDATE tool_execution SET status=?,result_json=? WHERE tool_call_id=?",
+                      resultStatus,
+                      store.encode(result),
+                      call);
+                  store.event(id, "TOOL_RESULT", call, result);
+                  resolveQueued(id, call);
+                  if ("CANCELLED".equals(task.get("status"))) return false;
+                  if ("UNKNOWN".equals(resultStatus)) {
+                    store.status(id, "NEEDS_RECONCILIATION");
+                    return false;
+                  }
+                  advanceQueued(id);
+                  if (hasReadyExecution(id)) return true;
+                  if ("RUNNING".equals(store.lock(id).get("status")) && !hasModel) {
+                    store.event(
+                        id,
+                        "ASSISTANT_TEXT",
+                        null,
+                        Map.of(
+                            "text",
+                            "已保存探针证据。请在右上角「设置」中配置大模型 API 网址和 Key 后继续 AI 诊断。"));
+                    store.status(id, "WAITING_USER");
+                  }
+                  return false;
+                }));
+    if (hasMoreReady) dispatch(id);
+    else if (hasModel) nextStep(id);
   }
 
   private Object executeClaimed(Map<String, Object> claimed) {
@@ -501,29 +610,36 @@ public class AgentService {
       }
       if (registry.require(name).remote()) {
         var config = store.payload(task.get("config_snapshot_json").toString());
-        if (name.equals("write_remote_file")
-            && config.path("approvalPolicy").asText().equals("READ_ONLY")) {
+        String policy = config.path("approvalPolicy").asText("DEFAULT");
+        if (name.equals("write_remote_file") && policy.equals("READ_ONLY")) {
           store.event(id, "TOOL_RESULT", callId, Map.of("status", "POLICY_DENIED"));
           resolveQueued(id, callId);
           continue;
         }
         String probe = name.equals("run_probe") ? args.path("probeId").asText() : name;
+        var level = assessRisk(name, probe);
+        boolean needsApproval = requiresApproval(policy, level);
         long refused =
-            name.equals("run_probe")
+            name.equals("write_remote_file")
                 ? store.db.queryForObject(
-                    "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND probe_id=? AND status='REJECTED'",
-                    Long.class,
-                    id,
-                    probe)
-                : store.db.queryForObject(
-                    """
-                SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND probe_id=? AND status='REJECTED'
-                AND JSON_UNQUOTE(JSON_EXTRACT(args_json,'$.path'))=?
-                """,
+                    "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND probe_id=? AND status='REJECTED' AND args_json=?",
                     Long.class,
                     id,
                     probe,
-                    args.path("path").asText());
+                    arguments)
+                : (needsApproval
+                    ? store.db.queryForObject(
+                        name.equals("run_probe")
+                            ? "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND probe_id=? AND status='REJECTED'"
+                            : """
+                                SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND probe_id=? AND status='REJECTED'
+                                AND JSON_UNQUOTE(JSON_EXTRACT(args_json,'$.path'))=?
+                                """,
+                        Long.class,
+                        name.equals("run_probe")
+                            ? new Object[] {id, probe}
+                            : new Object[] {id, probe, args.path("path").asText()})
+                    : 0L);
         if (refused > 0) {
           store.event(
               id, "TOOL_RESULT", callId, Map.of("status", "REJECTED_BY_USER", "reason", "此操作已被拒绝"));
@@ -535,20 +651,30 @@ public class AgentService {
         String approval = UUID.randomUUID().toString();
         store.db.update(
             """
-          INSERT INTO tool_approval(id,task_id,tool_call_id,probe_id,binding_json,args_json,status,expire_at)
-          VALUES(?,?,?,?,?,?,'PENDING_APPROVAL',DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL 5 MINUTE))
+          INSERT INTO tool_approval(id,task_id,tool_call_id,probe_id,binding_json,args_json,status,reviewer_comment,expire_at)
+          VALUES(?,?,?,?,?,?,?,?,DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL 5 MINUTE))
           """,
             approval,
             id,
             callId,
             probe,
             probes.binding(owner, host),
-            arguments);
-        freezeApproval(approval, owner, host, name);
+            arguments,
+            needsApproval ? "PENDING_APPROVAL" : "AUTO_APPROVED",
+            needsApproval ? null : "AUTO_POLICY:" + policy);
+        freezeApproval(approval, owner, host, name, level);
         store.db.update(
             "UPDATE agent_tool_call SET status='WAITING' WHERE task_id=? AND tool_call_id=?",
             id,
             callId);
+        if (!needsApproval) {
+          store.db.update(
+              "INSERT INTO tool_execution(tool_call_id,task_id,approval_id,status) VALUES(?,?,?,'READY')",
+              callId,
+              id,
+              approval);
+          return;
+        }
         store.event(
             id,
             "APPROVAL_REQUIRED",
@@ -561,7 +687,7 @@ public class AgentService {
                 "arguments",
                 arguments,
                 "risk",
-                name.equals("write_remote_file") ? "HIGH" : "LOW"));
+                level.name()));
         store.status(id, "WAITING_APPROVAL");
         return;
       }
@@ -723,11 +849,13 @@ public class AgentService {
             if ("CANCELLED".equals(current.get("status"))) cancelQueued(id, "CANCELLED");
             else advanceQueued(id);
           });
+      model.clearStream(id, first.callId(), false);
       if ("RUNNING"
           .equals(
               store.db.queryForObject(
                   "SELECT status FROM agent_task WHERE id=?", String.class, id))) dispatch(id);
     } catch (Exception error) {
+      model.clearStream(id, null, true);
       org.slf4j.LoggerFactory.getLogger(AgentService.class)
           .warn(
               "Agent step {} failed: {} at {}",

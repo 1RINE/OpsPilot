@@ -14,6 +14,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 @SpringBootTest
@@ -29,6 +30,7 @@ class AgentIntegrationTest {
   @MockBean ProbeExecutor probes;
   @MockBean DiagnosticModel model;
   @MockBean com.opspilot.auth.LlmSettingsService llmSettings;
+  @SpyBean com.opspilot.host.AgentFileTools files;
   long host;
 
   @BeforeEach
@@ -40,6 +42,20 @@ class AgentIntegrationTest {
     when(probes.binding(anyLong(), anyLong())).thenReturn("frozen-test-binding");
     when(probes.execute(anyLong(), anyLong(), anyString(), anyString()))
         .thenReturn(new ProbeExecutor.Result("SUCCEEDED", "evidence", 0, Instant.now(), false));
+    doReturn(
+            Map.of(
+                "status",
+                "SUCCEEDED",
+                "path",
+                "/etc/nginx/nginx.conf",
+                "digest",
+                "a".repeat(64),
+                "content",
+                "server {}",
+                "sampledAt",
+                Instant.now().toString()))
+        .when(files)
+        .execute(anyLong(), anyLong(), anyString(), anyString(), anyString());
     host =
         hosts
             .create(
@@ -81,7 +97,12 @@ class AgentIntegrationTest {
   }
 
   String create() {
-    return service.create(1, host, "test diagnosis", "disk_usage");
+    return service.create(
+        1,
+        host,
+        "test diagnosis",
+        "disk_usage",
+        new TaskConfiguration.Options(null, null, null, null, null, "EVERY_REMOTE_CALL"));
   }
 
   String approval(String task) {
@@ -196,11 +217,228 @@ class AgentIntegrationTest {
   }
 
   void awaitWaiting(String task) throws Exception {
+    awaitStatus(task, "WAITING_USER");
+  }
+
+  void awaitStatus(String task, String expected) throws Exception {
     for (int attempt = 0; attempt < 200; attempt++) {
-      if ("WAITING_USER".equals(store.require(1, task).get("status"))) return;
+      if (expected.equals(store.require(1, task).get("status"))) return;
       Thread.sleep(20);
     }
-    fail("Model did not reach WAITING_USER");
+    fail("Task did not reach " + expected);
+  }
+
+  @Test
+  void defaultPolicyAutoExecutesMultipleReadOnlyProbesAndGatesWrites() throws Exception {
+    when(model.available()).thenReturn(true);
+    var rounds = new java.util.concurrent.atomic.AtomicInteger();
+    String callId = UUID.randomUUID().toString();
+    when(model.next(anyMap()))
+        .thenAnswer(
+            invocation -> {
+              int round = rounds.getAndIncrement();
+              if (round == 0) {
+                var second =
+                    new DiagnosticModel.Decision(
+                        "probe",
+                        "load",
+                        "",
+                        0,
+                        10,
+                        5,
+                        callId,
+                        "{\"probeId\":\"load\"}",
+                        "toolu_load",
+                        List.of());
+                return new DiagnosticModel.Decision(
+                    "probe",
+                    "memory",
+                    "",
+                    0,
+                    10,
+                    5,
+                    callId,
+                    "{\"probeId\":\"memory\"}",
+                    "toolu_mem",
+                    List.of(second));
+              }
+              if (round == 1) {
+                return new DiagnosticModel.Decision(
+                    "write_remote_file",
+                    "",
+                    "",
+                    0,
+                    10,
+                    5,
+                    UUID.randomUUID().toString(),
+                    "{\"path\":\"/etc/nginx/nginx.conf\",\"content\":\"worker_processes 2;\",\"expectedDigest\":\""
+                        + "a".repeat(64)
+                        + "\"}",
+                    "toolu_write",
+                    List.of());
+              }
+              return new DiagnosticModel.Decision(
+                  "ask", "", "已完成配置修改。", 0, 10, 5, UUID.randomUUID().toString());
+            });
+    String task =
+        service.create(
+            1,
+            host,
+            "帮我检查内存和负载",
+            "",
+            new TaskConfiguration.Options(null, null, null, null, null, "DEFAULT"));
+    awaitStatus(task, "WAITING_APPROVAL");
+    verify(probes, times(2)).execute(anyLong(), anyLong(), anyString(), anyString());
+    assertThat(
+            db.queryForObject(
+                "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND status='AUTO_APPROVED'",
+                Integer.class,
+                task))
+        .isEqualTo(2);
+    assertThat(
+            db.queryForObject(
+                "SELECT risk_level FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+                String.class,
+                task))
+        .isEqualTo("HIGH");
+    String pendingApprovalId =
+        db.queryForObject(
+            "SELECT id FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+            String.class,
+            task);
+    service.decide(1, pendingApprovalId, true, "");
+    awaitWaiting(task);
+    verify(files, times(1))
+        .execute(anyLong(), anyLong(), eq("write_remote_file"), anyString(), anyString());
+    AnthropicMessageValidator.validate(messages.reconstruct(task));
+  }
+
+  @Test
+  void trustedPolicyAutoExecutesNonCriticalWritesAndGatesCritical() throws Exception {
+    assertThat(AgentService.requiresApproval("DEFAULT", RiskPolicyEngine.Level.LOW)).isFalse();
+    assertThat(AgentService.requiresApproval("DEFAULT", RiskPolicyEngine.Level.HIGH)).isTrue();
+    assertThat(AgentService.requiresApproval("TRUSTED", RiskPolicyEngine.Level.HIGH)).isFalse();
+    assertThat(AgentService.requiresApproval("TRUSTED", RiskPolicyEngine.Level.CRITICAL)).isTrue();
+
+    when(model.available()).thenReturn(true);
+    var rounds = new java.util.concurrent.atomic.AtomicInteger();
+    when(model.next(anyMap()))
+        .thenAnswer(
+            invocation -> {
+              if (rounds.getAndIncrement() == 0) {
+                return new DiagnosticModel.Decision(
+                    "write_remote_file",
+                    "",
+                    "",
+                    0,
+                    10,
+                    5,
+                    UUID.randomUUID().toString(),
+                    "{\"path\":\"/etc/nginx/nginx.conf\",\"content\":\"worker_processes 2;\",\"expectedDigest\":\""
+                        + "a".repeat(64)
+                        + "\"}",
+                    "toolu_trusted_write",
+                    List.of());
+              }
+              return new DiagnosticModel.Decision(
+                  "ask", "", "已写入并完成调整。", 0, 10, 5, UUID.randomUUID().toString());
+            });
+    String task =
+        service.create(
+            1,
+            host,
+            "帮我修改 nginx",
+            "",
+            new TaskConfiguration.Options(null, null, null, null, null, "TRUSTED"));
+    awaitWaiting(task);
+    verify(files, times(1))
+        .execute(anyLong(), anyLong(), eq("write_remote_file"), anyString(), anyString());
+    assertThat(
+            db.queryForObject(
+                "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND status='AUTO_APPROVED'",
+                Integer.class,
+                task))
+        .isEqualTo(1);
+    assertThat(
+            db.queryForObject(
+                "SELECT COUNT(*) FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+                Integer.class,
+                task))
+        .isZero();
+  }
+
+  @Test
+  void rejectWithContinueRedirectsConversationAndKeepsValidToolPairing() throws Exception {
+    when(model.available()).thenReturn(true);
+    var rounds = new java.util.concurrent.atomic.AtomicInteger();
+    when(model.next(anyMap()))
+        .thenAnswer(
+            invocation -> {
+              if (rounds.getAndIncrement() == 0) {
+                return new DiagnosticModel.Decision(
+                    "write_remote_file",
+                    "",
+                    "",
+                    0,
+                    10,
+                    5,
+                    UUID.randomUUID().toString(),
+                    "{\"path\":\"/etc/nginx/nginx.conf\",\"content\":\"worker_processes 2;\",\"expectedDigest\":\""
+                        + "a".repeat(64)
+                        + "\"}",
+                    "toolu_write_1",
+                    List.of());
+              }
+              return new DiagnosticModel.Decision(
+                  "ask", "", "好的，已取消修改，改为只读分析。", 0, 10, 5, UUID.randomUUID().toString());
+            });
+    String task =
+        service.create(
+            1,
+            host,
+            "请修改 nginx",
+            "",
+            new TaskConfiguration.Options(null, null, null, null, null, "DEFAULT"));
+    awaitStatus(task, "WAITING_APPROVAL");
+    String approvalId = approval(task);
+
+    service.decide(1, approvalId, false, "不用修改，改成只读分析", true);
+    awaitWaiting(task);
+
+    assertThat(rounds.get()).isEqualTo(2);
+    assertThat(
+            db.queryForObject(
+                "SELECT status FROM tool_approval WHERE id=?", String.class, approvalId))
+        .isEqualTo("REJECTED");
+    var events = store.events(1, task, 0, 200);
+    assertThat(events)
+        .anySatisfy(
+            event -> {
+              assertThat(event.get("event_type")).isEqualTo("TOOL_RESULT");
+              assertThat(event.get("payload_json").toString()).contains("REJECTED_BY_USER");
+            })
+        .anySatisfy(
+            event -> {
+              assertThat(event.get("event_type")).isEqualTo("USER_MESSAGE");
+              assertThat(event.get("payload_json").toString()).contains("不用修改，改成只读分析");
+            });
+    AnthropicMessageValidator.validate(messages.reconstruct(task));
+  }
+
+  @Test
+  void updatePolicyChangesTaskSnapshotMidConversation() {
+    String task =
+        service.create(
+            1,
+            host,
+            "只保存问题",
+            null,
+            new TaskConfiguration.Options(null, null, null, null, null, "DEFAULT"));
+    service.updatePolicy(1, task, "TRUSTED");
+    String snapshotJson =
+        db.queryForObject(
+            "SELECT config_snapshot_json FROM agent_task WHERE id=?", String.class, task);
+    assertThat(store.payload(snapshotJson).path("approvalPolicy").asText()).isEqualTo("TRUSTED");
   }
 
   @Test
@@ -272,7 +510,12 @@ class AgentIntegrationTest {
             new DiagnosticModel.Decision(
                 "probe", "memory", "需要继续检查内存", 0, 20, 10, UUID.randomUUID().toString()));
     String task = create();
-    service.decide(1, approval(task), true, "");
+    String pendingApprovalId =
+        db.queryForObject(
+            "SELECT id FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+            String.class,
+            task);
+    service.decide(1, pendingApprovalId, true, "");
     for (int attempt = 0; attempt < 100; attempt++) {
       if ("WAITING_APPROVAL".equals(store.require(1, task).get("status"))
           && ((Number) store.require(1, task).get("current_step")).intValue() == 2) break;
@@ -302,7 +545,12 @@ class AgentIntegrationTest {
                   "finish", "", "已依据采样结果完成诊断", evidence, 20, 10, UUID.randomUUID().toString());
             });
     String task = create();
-    service.decide(1, approval(task), true, "");
+    String pendingApprovalId =
+        db.queryForObject(
+            "SELECT id FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+            String.class,
+            task);
+    service.decide(1, pendingApprovalId, true, "");
     for (int attempt = 0; attempt < 100; attempt++) {
       if ("COMPLETED".equals(store.require(1, task).get("status"))) break;
       Thread.sleep(20);
@@ -319,7 +567,12 @@ class AgentIntegrationTest {
             new DiagnosticModel.Decision(
                 "finish", "", "没有证据的结束", 999999, 20, 10, UUID.randomUUID().toString()));
     String task = create();
-    service.decide(1, approval(task), true, "");
+    String pendingApprovalId =
+        db.queryForObject(
+            "SELECT id FROM tool_approval WHERE task_id=? AND status='PENDING_APPROVAL'",
+            String.class,
+            task);
+    service.decide(1, pendingApprovalId, true, "");
     for (int attempt = 0; attempt < 100; attempt++) {
       if ("INSUFFICIENT_EVIDENCE".equals(store.require(1, task).get("status"))) break;
       Thread.sleep(20);

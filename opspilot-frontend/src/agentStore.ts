@@ -3,19 +3,40 @@ import { ref, shallowRef } from "vue";
 import { api } from "./api";
 import { OrderedEvents, type AgentEvent } from "./agentEvents";
 
+export interface StreamState {
+  callId: string;
+  thinking: string;
+  text: string;
+  tool: string;
+}
+
 export const useAgentStore = defineStore("agent", () => {
   const taskId = ref("");
   const detail = shallowRef<any>();
   const ordered = ref(new OrderedEvents());
+  const streaming = ref<StreamState | null>(null);
   let revision = 0;
   let loading: Promise<void> | undefined;
   let targetSeq = 0;
+
+  function clearStreamIfCommitted() {
+    const activeCallId = streaming.value?.callId;
+    if (!activeCallId) return;
+    if (
+      ordered.value.events.some(
+        (event) => event.payload?.llmCallId === activeCallId,
+      )
+    ) {
+      streaming.value = null;
+    }
+  }
 
   function select(id: string) {
     revision++;
     taskId.value = id;
     detail.value = undefined;
     ordered.value = new OrderedEvents();
+    streaming.value = null;
     targetSeq = 0;
     loading = undefined;
   }
@@ -24,9 +45,49 @@ export const useAgentStore = defineStore("agent", () => {
     type?: string;
     lastSeq?: number;
     events?: AgentEvent[];
+    callId?: string;
+    kind?: string;
+    delta?: string;
+    tool?: string;
+    thinking?: string;
+    text?: string;
   }) {
+    if (frame.type === "stream_snapshot") {
+      if (!frame.callId) return;
+      streaming.value = {
+        callId: frame.callId,
+        thinking: frame.thinking ?? "",
+        text: frame.text ?? "",
+        tool: frame.tool ?? "",
+      };
+      return;
+    }
+    if (frame.type === "stream_delta") {
+      if (!frame.callId) return;
+      const current =
+        streaming.value && streaming.value.callId === frame.callId
+          ? streaming.value
+          : { callId: frame.callId, thinking: "", text: "", tool: "" };
+      if (frame.kind === "thinking" && frame.delta) {
+        current.thinking += frame.delta;
+      } else if (frame.kind === "text" && frame.delta) {
+        current.text += frame.delta;
+      }
+      if (frame.tool) {
+        current.tool = frame.tool;
+      }
+      streaming.value = { ...current };
+      return;
+    }
+    if (frame.type === "stream_end") {
+      if (!frame.callId || streaming.value?.callId === frame.callId) {
+        streaming.value = null;
+      }
+      return;
+    }
     targetSeq = Math.max(targetSeq, frame.lastSeq ?? 0);
     for (const event of frame.events ?? []) ordered.value.accept(event);
+    clearStreamIfCommitted();
   }
 
   async function reconcile(version: number, id: string) {
@@ -46,6 +107,10 @@ export const useAgentStore = defineStore("agent", () => {
       if (ordered.value.confirmedSeq === before)
         throw new Error("事件序号存在缺口，正在等待重新同步");
     }
+    clearStreamIfCommitted();
+    if (snapshot.task.status !== "RUNNING" && streaming.value) {
+      streaming.value = null;
+    }
   }
 
   function sync(): Promise<void> {
@@ -59,5 +124,5 @@ export const useAgentStore = defineStore("agent", () => {
     return promise;
   }
 
-  return { taskId, detail, ordered, select, receive, sync };
+  return { taskId, detail, ordered, streaming, select, receive, sync };
 });

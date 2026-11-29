@@ -83,4 +83,53 @@ describe("Agent state recovery", () => {
     expect(store.detail).toBeUndefined();
     expect(store.ordered.confirmedSeq).toBe(0);
   });
+
+  it("accumulates stream deltas and clears cleanly when committed events arrive", () => {
+    const store = useAgentStore();
+    store.select("task");
+
+    store.receive({
+      type: "stream_delta",
+      callId: "call-1",
+      kind: "thinking",
+      delta: "分析中",
+    });
+    store.receive({
+      type: "stream_delta",
+      callId: "call-1",
+      kind: "text",
+      delta: "你好，",
+      tool: "ask_user",
+    });
+    store.receive({
+      type: "stream_delta",
+      callId: "call-1",
+      kind: "text",
+      delta: "请问有什么需要？",
+      tool: "ask_user",
+    });
+
+    expect(store.streaming).toEqual({
+      callId: "call-1",
+      thinking: "分析中",
+      text: "你好，请问有什么需要？",
+      tool: "ask_user",
+    });
+
+    store.receive({
+      lastSeq: 1,
+      events: [
+        {
+          seq_no: 1,
+          event_type: "ASSISTANT_THINKING",
+          tool_call_id: null,
+          payload_json: JSON.stringify({ text: "分析中", llmCallId: "call-1" }),
+          created_at: "",
+        },
+      ],
+    });
+
+    expect(store.streaming).toBeNull();
+    expect(store.ordered.events).toHaveLength(1);
+  });
 });

@@ -10,6 +10,8 @@ import {
   EyeOff,
   HardDrive,
   PanelLeft,
+  PanelLeftClose,
+  PanelRight,
   Plus,
   RefreshCw,
   Server,
@@ -46,13 +48,154 @@ import { defineAsyncComponent } from "vue";
 const RemoteEditor = defineAsyncComponent(() => import("./RemoteEditor.vue"));
 const fileMode = ref(false);
 const splitMode = ref(false);
-const showHosts = ref(true);
-const showInspector = ref(!window.matchMedia("(max-width: 870px)").matches);
+function readBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : raw === "true";
+  } catch {
+    return fallback;
+  }
+}
+function readNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const value = Number(localStorage.getItem(key));
+    return Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+function saveSetting(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage write failures in restricted contexts.
+  }
+}
+const showHosts = ref(readBool("opspilot.layout.showHosts", true));
+const showInspector = ref(
+  readBool(
+    "opspilot.layout.showInspector",
+    !window.matchMedia("(max-width: 870px)").matches,
+  ),
+);
+const leftWidth = ref(readNumber("opspilot.layout.leftWidth", 248, 180, 420));
+const rightWidth = ref(readNumber("opspilot.layout.rightWidth", 410, 320, 680));
+const terminalRatio = ref(readNumber("opspilot.layout.terminalRatio", 52, 20, 80));
+const dragging = ref<"left" | "right" | "split" | null>(null);
+const workbenchEl = ref<HTMLElement>();
+const workspaceContentEl = ref<HTMLElement>();
 const inspectorView = ref<"agent" | "host">("agent");
 const inspectorToggle = ref<HTMLButtonElement>();
+function toggleHosts() {
+  showHosts.value = !showHosts.value;
+  saveSetting("opspilot.layout.showHosts", String(showHosts.value));
+}
+function toggleInspector() {
+  showInspector.value = !showInspector.value;
+  saveSetting("opspilot.layout.showInspector", String(showInspector.value));
+}
 function closeInspector() {
   showInspector.value = false;
+  saveSetting("opspilot.layout.showInspector", "false");
   inspectorToggle.value?.focus();
+}
+function resetWidth(side: "left" | "right") {
+  if (side === "left") {
+    leftWidth.value = 248;
+    saveSetting("opspilot.layout.leftWidth", "248");
+  } else {
+    rightWidth.value = 410;
+    saveSetting("opspilot.layout.rightWidth", "410");
+  }
+}
+function resetSplitRatio() {
+  terminalRatio.value = 52;
+  saveSetting("opspilot.layout.terminalRatio", "52");
+}
+let stopActiveResize: (() => void) | undefined;
+function startSplitResize(event: PointerEvent) {
+  event.preventDefault();
+  stopActiveResize?.();
+  const container = workspaceContentEl.value;
+  if (!container) return;
+  dragging.value = "split";
+  document.body.classList.add("is-resizing-row");
+
+  const onMove = (move: PointerEvent) => {
+    const rect = container.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const minPercent = Math.min(45, (140 / rect.height) * 100);
+    const maxPercent = Math.max(55, 100 - minPercent);
+    const raw = ((move.clientY - rect.top) / rect.height) * 100;
+    terminalRatio.value = Math.round(Math.max(minPercent, Math.min(maxPercent, raw)));
+  };
+  const onStop = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onStop);
+    window.removeEventListener("pointercancel", onStop);
+    document.body.classList.remove("is-resizing-row");
+    dragging.value = null;
+    stopActiveResize = undefined;
+    saveSetting("opspilot.layout.terminalRatio", String(terminalRatio.value));
+  };
+  stopActiveResize = onStop;
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onStop);
+  window.addEventListener("pointercancel", onStop);
+}
+function startResize(side: "left" | "right", event: PointerEvent) {
+  event.preventDefault();
+  stopActiveResize?.();
+  const startX = event.clientX;
+  const startWidth = side === "left" ? leftWidth.value : rightWidth.value;
+  dragging.value = side;
+  document.body.classList.add("is-resizing");
+
+  const onMove = (move: PointerEvent) => {
+    const totalWidth = workbenchEl.value?.clientWidth ?? window.innerWidth;
+    if (side === "left") {
+      const otherWidth =
+        page.value === "workspace" && showInspector.value ? rightWidth.value : 0;
+      const max = Math.min(420, Math.max(180, totalWidth - otherWidth - 260));
+      leftWidth.value = Math.round(
+        Math.max(180, Math.min(max, startWidth + (move.clientX - startX))),
+      );
+    } else {
+      const otherWidth = showHosts.value ? leftWidth.value : 0;
+      const max = Math.min(680, Math.max(320, totalWidth - otherWidth - 260));
+      rightWidth.value = Math.round(
+        Math.max(320, Math.min(max, startWidth - (move.clientX - startX))),
+      );
+    }
+  };
+  const onStop = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onStop);
+    window.removeEventListener("pointercancel", onStop);
+    document.body.classList.remove("is-resizing");
+    dragging.value = null;
+    stopActiveResize = undefined;
+    saveSetting(
+      side === "left" ? "opspilot.layout.leftWidth" : "opspilot.layout.rightWidth",
+      String(side === "left" ? leftWidth.value : rightWidth.value),
+    );
+  };
+  stopActiveResize = onStop;
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onStop);
+  window.addEventListener("pointercancel", onStop);
+}
+function onLayoutKeydown(event: KeyboardEvent) {
+  if (!auth.value) return;
+  if (event.target instanceof HTMLElement && event.target.closest(".xterm")) return;
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+  if (event.key.toLowerCase() !== "b") return;
+  event.preventDefault();
+  if (event.shiftKey) {
+    if (page.value === "workspace") toggleInspector();
+  } else {
+    toggleHosts();
+  }
 }
 const requestedFile = ref("");
 import TerminalPane from "./TerminalPane.vue";
@@ -229,6 +372,7 @@ function storageChanged(event: StorageEvent) {
 onMounted(() => {
   window.addEventListener(authExpiredEvent, signOut);
   window.addEventListener("storage", storageChanged);
+  window.addEventListener("keydown", onLayoutKeydown);
   if (auth.value) {
     void refresh();
     void loadProfile();
@@ -236,8 +380,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopActiveResize?.();
   window.removeEventListener(authExpiredEvent, signOut);
   window.removeEventListener("storage", storageChanged);
+  window.removeEventListener("keydown", onLayoutKeydown);
 });
 </script>
 
@@ -316,25 +462,32 @@ onBeforeUnmount(() => {
         </button>
       </nav>
       <div class="grow"></div>
-      <button
-        class="plain workspace-toolbar-toggle"
-        aria-label="主机栏"
-        :aria-pressed="showHosts"
-        @click="showHosts = !showHosts"
-      >
-        <PanelLeft :size="15" /><span>主机栏</span>
-      </button>
-      <button
-        v-if="page === 'workspace'"
-        class="plain workspace-toolbar-toggle"
-        ref="inspectorToggle"
-        aria-label="Agent 栏"
-        aria-controls="workspace-inspector"
-        :aria-expanded="showInspector"
-        @click="showInspector = !showInspector"
-      >
-        <Sparkles :size="15" /><span>Agent 栏</span>
-      </button>
+      <div class="panel-toggle-group" role="group" aria-label="面板开关">
+        <button
+          type="button"
+          class="plain panel-toggle workspace-toolbar-toggle"
+          aria-label="切换主机栏"
+          title="切换主机栏（⌘ / Ctrl + B）"
+          :aria-pressed="showHosts"
+          @click="toggleHosts"
+        >
+          <PanelLeft :size="15" /><span>主机栏</span>
+        </button>
+        <button
+          v-if="page === 'workspace'"
+          type="button"
+          class="plain panel-toggle workspace-toolbar-toggle"
+          ref="inspectorToggle"
+          aria-label="切换 Agent 栏"
+          title="切换 Agent 栏（⌘ / Ctrl + Shift + B）"
+          aria-controls="workspace-inspector"
+          :aria-expanded="showInspector"
+          :aria-pressed="showInspector"
+          @click="toggleInspector"
+        >
+          <PanelRight :size="15" /><span>Agent 栏</span>
+        </button>
+      </div>
       <button
         type="button"
         class="plain workspace-toolbar-toggle"
@@ -373,7 +526,11 @@ onBeforeUnmount(() => {
       {{ issue || info }}
     </div>
 
-    <div class="workbench">
+    <div
+      ref="workbenchEl"
+      class="workbench"
+      :style="{ '--left-width': leftWidth + 'px', '--right-width': rightWidth + 'px' }"
+    >
       <aside class="sidebar" v-show="showHosts">
         <div class="panel-title">
           <Server :size="16" />
@@ -386,6 +543,15 @@ onBeforeUnmount(() => {
             @click="dialog = {}"
           >
             <Plus :size="18" />
+          </button>
+          <button
+            type="button"
+            class="icon-button"
+            title="收起主机栏（⌘ / Ctrl + B）"
+            aria-label="收起主机栏"
+            @click="toggleHosts"
+          >
+            <PanelLeftClose :size="16" />
           </button>
         </div>
         <div class="sidebar-items">
@@ -405,10 +571,6 @@ onBeforeUnmount(() => {
                 :class="{ online: activeHostIds.has(item.id) }"
               ></span>
               <strong class="ellipsis">{{ item.name }}</strong>
-              <span class="grow"></span>
-              <span v-if="activeHostIds.has(item.id)" class="badge good"
-                >已连接</span
-              >
             </span>
             <template v-if="item.snapshot">
               <span class="meter-row"
@@ -479,6 +641,17 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </aside>
+      <div
+        v-show="showHosts"
+        class="panel-resizer"
+        :class="{ active: dragging === 'left' }"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整主机栏宽度"
+        title="拖动调整宽度，双击恢复默认"
+        @pointerdown="startResize('left', $event)"
+        @dblclick="resetWidth('left')"
+      ></div>
 
       <main v-if="page === 'hosts'" class="host-management">
         <div class="page-heading">
@@ -590,7 +763,7 @@ onBeforeUnmount(() => {
               fileMode = !fileMode;
             "
           >
-            {{ fileMode ? "终端" : "远程文件" }}
+            {{ fileMode ? "终端" : "SFTP" }}
           </button>
           <button
             class="plain"
@@ -601,7 +774,7 @@ onBeforeUnmount(() => {
               if (splitMode) fileMode = true;
             "
           >
-            分屏
+            上下分屏
           </button>
           <button
             class="plain new-session"
@@ -612,7 +785,12 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <section class="workspace-content" :class="{ split: splitMode }">
+        <section
+          ref="workspaceContentEl"
+          class="workspace-content"
+          :class="{ split: splitMode }"
+          :style="splitMode ? { '--terminal-ratio': terminalRatio + '%' } : undefined"
+        >
           <section class="terminal-area" v-show="!fileMode || splitMode">
             <TerminalPane
               v-for="session in workbench.mountedSessions"
@@ -659,15 +837,43 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </section>
+          <div
+            v-if="splitMode && host"
+            class="panel-resizer-h"
+            :class="{ active: dragging === 'split' }"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="调整终端与 SFTP 高度比例"
+            title="上下拖动调整高度，双击恢复均分"
+            @pointerdown="startSplitResize($event)"
+            @dblclick="resetSplitRatio"
+          ></div>
           <section v-if="fileMode && host" class="editor-area">
             <RemoteEditor
               v-if="fileMode && host"
               :host-id="host.id"
               :requested-path="requestedFile"
+              :closable="splitMode || fileMode"
+              @close="
+                splitMode = false;
+                fileMode = false;
+              "
             />
           </section>
         </section>
       </main>
+      <div
+        v-if="page === 'workspace'"
+        v-show="showInspector"
+        class="panel-resizer"
+        :class="{ active: dragging === 'right' }"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整 Agent 栏宽度"
+        title="拖动调整宽度，双击恢复默认"
+        @pointerdown="startResize('right', $event)"
+        @dblclick="resetWidth('right')"
+      ></div>
 
       <aside
         v-if="page === 'workspace'"

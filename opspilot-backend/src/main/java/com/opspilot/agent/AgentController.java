@@ -35,7 +35,9 @@ public class AgentController {
       @Size(max = 64) String probeId,
       @Valid TaskConfiguration.Options options) {}
 
-  record Decision(@Size(max = 1000) String reason) {}
+  record Decision(@Size(max = 1000) String reason, Boolean continueAfterReject) {}
+
+  record PolicyUpdate(@NotBlank String approvalPolicy) {}
 
   record Message(@NotBlank @Size(max = 4000) String text) {}
 
@@ -160,6 +162,15 @@ public class AgentController {
     return new Api.Response<>(true);
   }
 
+  @PutMapping("/tasks/{id}/policy")
+  Object updatePolicy(
+      @AuthenticationPrincipal Jwt jwt,
+      @PathVariable String id,
+      @Valid @RequestBody PolicyUpdate input) {
+    service.updatePolicy(AuthController.owner(jwt), id, input.approvalPolicy());
+    return new Api.Response<>(true);
+  }
+
   @PostMapping("/approvals/{id}/{decision}")
   Object decide(
       @AuthenticationPrincipal Jwt jwt,
@@ -171,7 +182,8 @@ public class AgentController {
         AuthController.owner(jwt),
         id,
         decision.equals("approve"),
-        input.reason() == null ? "" : input.reason());
+        input.reason() == null ? "" : input.reason(),
+        Boolean.TRUE.equals(input.continueAfterReject()));
     return new Api.Response<>(true);
   }
 }

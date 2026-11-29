@@ -60,6 +60,52 @@ label > textarea { resize: vertical; }
 .topbar nav { display: flex; align-self: stretch; border-left: 1px solid var(--line); padding-left: 11px; }
 .topbar nav button, .terminal-tabs button { height: 100%; border: 0; border-radius: 0; border-bottom: 2px solid transparent; background: none; color: #adbed0; padding: 0 14px; }
 .topbar nav .current, .terminal-tabs .current { color: #f4f8fd; border-bottom-color: var(--accent); background: #182434; }
+.panel-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid #283344;
+  border-radius: 8px;
+  background: #0e141e;
+}
+.panel-toggle {
+  min-height: 28px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #8f9fb4;
+}
+.panel-toggle[aria-pressed="true"] {
+  background: #1e2b3d;
+  border-color: #364a64;
+  color: #eef4fc;
+}
+.panel-resizer {
+  position: relative;
+  flex: 0 0 5px;
+  margin-inline: -2px;
+  z-index: 4;
+  cursor: col-resize;
+  background: transparent;
+  touch-action: none;
+}
+.panel-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 1.5px;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+.panel-resizer:hover::after,
+.panel-resizer.active::after {
+  background: var(--accent);
+}
+body.is-resizing,
+body.is-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
 .account { display: flex; align-items: center; gap: 7px; color: #b6c6d8; }
 .account-trigger {
   min-height: 40px;
@@ -213,6 +259,7 @@ td { border-top: 1px solid var(--line); }
 
 @media (max-width: 870px) {
   .workbench { position: relative; }
+  .panel-resizer { display: none; }
   .inspector { position: absolute; inset: 0 0 0 auto; width: min(420px, 100%); z-index: 8; box-shadow: -10px 0 40px #060a12a6; }
 }
 @media (max-width: 380px) {
@@ -225,7 +272,7 @@ td { border-top: 1px solid var(--line); }
   .topbar { gap: 8px; padding: 0 8px; }
   .topbar nav { padding-left: 2px; }
   .workspace-toolbar-toggle > span { display: none; }
-  .topbar > .workspace-toolbar-toggle { min-width: 32px; padding-inline: 6px; }
+  .panel-toggle { min-width: 30px; padding-inline: 6px; }
   .topbar nav button { padding: 0 9px; }
   .sidebar { flex-basis: 124px; }
   .sidebar-items { padding-inline: 5px; }
@@ -235,16 +282,43 @@ td { border-top: 1px solid var(--line); }
   .terminal-title .small, .terminal-title strong, .terminal-title > svg { display: none; }
   .terminal-pane { margin: 5px; }
 }
-@media (min-width: 1100px) {
-  .sidebar { flex: 0 0 auto; width: 245px; min-width: 190px; max-width: 360px; resize: horizontal; }
-  .inspector { flex: 0 0 auto; width: clamp(380px, 30vw, 460px); min-width: 320px; max-width: 550px; resize: horizontal; }
+@media (min-width: 871px) {
+  .sidebar { flex: 0 0 auto; width: var(--left-width, 248px); min-width: 180px; max-width: 420px; }
+  .inspector { flex: 0 0 auto; width: var(--right-width, 410px); min-width: 320px; max-width: 680px; }
 }
-.workspace-content { flex:1; min-height:0; display:flex; flex-direction:column; }
-.terminal-area { flex:1; min-height:0; display:flex; flex-direction:column; }
-.editor-area { flex:1; min-height:0; display:flex; border-top:1px solid var(--line); }
-.workspace-content.split .terminal-area { flex:0 0 auto; height:48%; min-height:170px; max-height:78%; resize:vertical; overflow:auto; border-bottom:3px solid var(--line); }
-.workspace-content:not(.split) .terminal-area { height:auto !important; }
-.workspace-content.split .terminal-empty { min-height:0; }
+.workspace-content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.terminal-area { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.editor-area { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.workspace-content.split .terminal-area { flex: 0 0 var(--terminal-ratio, 52%); min-height: 140px; max-height: 82%; overflow: hidden; }
+.workspace-content.split .terminal-pane { margin: 9px 9px 0; }
+.workspace-content.split .editor-area { min-height: 140px; }
+.workspace-content.split .editor-area .sftp-pane { margin: 0 9px 9px; }
+.workspace-content.split .terminal-empty { min-height: 0; }
+.panel-resizer-h {
+  position: relative;
+  flex: 0 0 9px;
+  cursor: row-resize;
+  background: transparent;
+  touch-action: none;
+}
+.panel-resizer-h::after {
+  content: "";
+  position: absolute;
+  inset: 3.5px 9px;
+  height: 2px;
+  border-radius: 999px;
+  background: #233042;
+  transition: background 0.15s ease;
+}
+.panel-resizer-h:hover::after,
+.panel-resizer-h.active::after {
+  background: var(--accent);
+}
+body.is-resizing-row,
+body.is-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
 
 /* Public landing and sign-in */
 html:has(.landing) { scroll-behavior: smooth; scroll-padding-top: 88px; }

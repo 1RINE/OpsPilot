@@ -22,10 +22,22 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 @Component
 class AgentPush extends TextWebSocketHandler implements SubProtocolCapable {
+  private static final class StreamState {
+    final String callId;
+    final StringBuilder thinking = new StringBuilder();
+    final StringBuilder text = new StringBuilder();
+    volatile String tool = "";
+
+    StreamState(String callId) {
+      this.callId = callId;
+    }
+  }
+
   private final WsTickets tickets;
   private final AgentStore store;
   private final ObjectMapper json;
   private final Map<String, WebSocketSession> clients = new ConcurrentHashMap<>();
+  private final Map<String, StreamState> activeStreams = new ConcurrentHashMap<>();
 
   AgentPush(WsTickets tickets, AgentStore store, ObjectMapper json) {
     this.tickets = tickets;
@@ -84,7 +96,12 @@ class AgentPush extends TextWebSocketHandler implements SubProtocolCapable {
 
   @Override
   public void afterConnectionEstablished(WebSocketSession session) {
-    clients.put(session.getId(), new ConcurrentWebSocketSessionDecorator(session, 3000, 65536));
+    var wrapped = new ConcurrentWebSocketSessionDecorator(session, 3000, 65536);
+    clients.put(session.getId(), wrapped);
+    Object task = wrapped.getAttributes().get("task");
+    if (task instanceof String taskId) {
+      sendStreamSnapshot(wrapped, taskId);
+    }
   }
 
   @Override
@@ -113,12 +130,137 @@ class AgentPush extends TextWebSocketHandler implements SubProtocolCapable {
           client.getAttributes().put("task", task);
           client.getAttributes().put("subscribed", true);
           publish(task);
+          sendStreamSnapshot(client, task);
         }
         default ->
             client.sendMessage(new TextMessage("{\"type\":\"error\",\"message\":\"不支持的消息类型\"}"));
       }
     } catch (Exception error) {
       client.sendMessage(new TextMessage("{\"type\":\"error\",\"message\":\"消息无效或无权订阅\"}"));
+    }
+  }
+
+  void publishStreamDelta(
+      String taskId, String callId, String kind, String delta, String tool) {
+    if (taskId == null || callId == null) return;
+    String safeDelta = delta == null ? "" : delta;
+    String safeTool = tool == null ? "" : tool;
+    if (safeDelta.isEmpty() && !"tool".equals(kind)) return;
+
+    var state =
+        activeStreams.compute(
+            taskId,
+            (ignored, current) ->
+                current != null && callId.equals(current.callId)
+                    ? current
+                    : new StreamState(callId));
+    synchronized (state) {
+      if ("thinking".equals(kind)) state.thinking.append(safeDelta);
+      else if ("text".equals(kind)) state.text.append(safeDelta);
+      if (!safeTool.isEmpty()) state.tool = safeTool;
+    }
+
+    try {
+      String payload =
+          json.writeValueAsString(
+              Map.of(
+                  "type",
+                  "stream_delta",
+                  "taskId",
+                  taskId,
+                  "callId",
+                  callId,
+                  "kind",
+                  kind,
+                  "delta",
+                  safeDelta,
+                  "tool",
+                  safeTool));
+      broadcastFrame(taskId, payload);
+    } catch (Exception ignored) {
+    }
+  }
+
+  void clearStream(String taskId, String callId) {
+    clearStream(taskId, callId, true);
+  }
+
+  void clearStream(String taskId, String callId, boolean broadcast) {
+    if (taskId == null) return;
+    if (callId == null) {
+      activeStreams.remove(taskId);
+    } else {
+      activeStreams.computeIfPresent(
+          taskId, (ignored, current) -> callId.equals(current.callId) ? null : current);
+    }
+    if (!broadcast) return;
+    try {
+      String payload =
+          json.writeValueAsString(
+              Map.of(
+                  "type",
+                  "stream_end",
+                  "taskId",
+                  taskId,
+                  "callId",
+                  callId == null ? "" : callId));
+      broadcastFrame(taskId, payload);
+    } catch (Exception ignored) {
+    }
+  }
+
+  private void sendStreamSnapshot(WebSocketSession client, String taskId) {
+    var state = activeStreams.get(taskId);
+    if (state == null) return;
+    var grant = (WsTickets.Grant) client.getAttributes().get("grant");
+    if (grant == null || !grant.authExpiresAt().isAfter(java.time.Instant.now())) return;
+    try {
+      String thinking;
+      String text;
+      String tool;
+      synchronized (state) {
+        thinking = state.thinking.toString();
+        text = state.text.toString();
+        tool = state.tool;
+      }
+      client.sendMessage(
+          new TextMessage(
+              json.writeValueAsString(
+                  Map.of(
+                      "type",
+                      "stream_snapshot",
+                      "taskId",
+                      taskId,
+                      "callId",
+                      state.callId,
+                      "thinking",
+                      thinking,
+                      "text",
+                      text,
+                      "tool",
+                      tool))));
+    } catch (Exception ignored) {
+    }
+  }
+
+  private void broadcastFrame(String taskId, String payload) {
+    for (var client : clients.values()) {
+      if (!taskId.equals(client.getAttributes().get("task"))
+          || Boolean.FALSE.equals(client.getAttributes().get("subscribed"))) continue;
+      try {
+        var grant = (WsTickets.Grant) client.getAttributes().get("grant");
+        if (grant == null || !grant.authExpiresAt().isAfter(java.time.Instant.now())) {
+          client.close(CloseStatus.POLICY_VIOLATION);
+          continue;
+        }
+        client.sendMessage(new TextMessage(payload));
+      } catch (Exception error) {
+        clients.remove(client.getId());
+        try {
+          client.close();
+        } catch (Exception ignored) {
+        }
+      }
     }
   }
 
