@@ -1,0 +1,48 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: opspilot
+      MYSQL_USER: opspilot
+      MYSQL_PASSWORD: ${OPSPILOT_DB_PASSWORD:?Set OPSPILOT_DB_PASSWORD}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    ports:
+      - "127.0.0.1:${OPSPILOT_DB_PORT:-3307}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  sshd:
+    image: opspilot-stage1-sshd:latest
+    ports:
+      - "127.0.0.1:${OPSPILOT_SSH_PORT:-32769}:22"
+    volumes:
+      - sshd-hostkeys:/etc/ssh/hostkeys
+      - sshd-home:/home
+      - sshd-nginx:/etc/nginx
+      - sshd-nginx-log:/var/log/nginx
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p /etc/ssh/hostkeys /run/sshd /etc/nginx /var/log/nginx &&
+        if [ ! -f /etc/ssh/hostkeys/ssh_host_ed25519_key ]; then
+          ssh-keygen -t ed25519 -N "" -f /etc/ssh/hostkeys/ssh_host_ed25519_key
+        fi &&
+        if ! id -u opsagent >/dev/null 2>&1; then
+          adduser -D -s /bin/sh opsagent && passwd -d opsagent
+        fi &&
+        chown -R opspilot:opspilot /home/opspilot &&
+        chown -R opsagent:opsagent /home/opsagent /etc/nginx /var/log/nginx &&
+        exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o HostKey=/etc/ssh/hostkeys/ssh_host_ed25519_key
+
+volumes:
+  mysql-data:
+  sshd-hostkeys:
+  sshd-home:
+  sshd-nginx:
+  sshd-nginx-log:

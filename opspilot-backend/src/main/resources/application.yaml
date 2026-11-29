@@ -1,0 +1,22 @@
+server:
+  address: ${OPSPILOT_BIND_ADDRESS:127.0.0.1}
+  port: ${OPSPILOT_PORT:8080}
+  error:
+    include-message: never
+spring:
+  datasource:
+    url: ${OPSPILOT_DB_URL:jdbc:mysql://127.0.0.1:${OPSPILOT_DB_PORT:3307}/opspilot?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true}
+    username: ${OPSPILOT_DB_USER:opspilot}
+    password: ${OPSPILOT_DB_PASSWORD}
+  mvc:
+    async:
+      request-timeout: 25s
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+opspilot:
+  credentials-key: ${OPSPILOT_CREDENTIALS_KEY}
+  jwt-key: ${OPSPILOT_JWT_KEY}
+  bootstrap-user: ${OPSPILOT_BOOTSTRAP_USER:admin}
+  bootstrap-password: ${OPSPILOT_BOOTSTRAP_PASSWORD:admin123}
+  terminal-idle-minutes: ${OPSPILOT_TERMINAL_IDLE_MINUTES:30}

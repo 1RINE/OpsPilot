@@ -1,0 +1,13 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="OpsPilot-local (.env)" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <module name="opspilot-backend" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.opspilot.OpsPilotApplication" />
+    <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
+    <option name="envFilePaths">
+      <option value="$PROJECT_DIR$/../.env" />
+    </option>
+    <method v="2">
+      <option name="Make" enabled="true" />
+    </method>
+  </configuration>
+</component>
